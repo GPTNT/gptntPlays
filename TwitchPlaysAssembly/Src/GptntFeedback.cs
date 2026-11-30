@@ -60,6 +60,11 @@ public sealed class GptntFeedback : IDisposable
 		public Bounds? WorldBounds;
 	}
 
+	private struct ScreenBounds
+	{
+		public float MinX, MinY, MaxX, MaxY;
+	}
+
 	private sealed class SavedRenderer
 	{
 		public Renderer Renderer;
@@ -155,29 +160,31 @@ public sealed class GptntFeedback : IDisposable
 					renderer.enabled = false;
 				}
 			}
-			// The isolated pass supplies a state-independent footprint. The second
-			// pass includes every RGB layer, so the bomb and room occlude that footprint.
+			Plane[] frustum = GeometryUtility.CalculateFrustumPlanes(camera);
+			bool[] independent = version == 2 ? FindOverlappingGroups(groups) : null;
+			// Keep the original v1 shared passes. V2 shares passes for groups whose
+			// projected footprints cannot overlap and rerenders only ambiguous groups.
 			camera.cullingMask = 0;
 			byte[] footprint = Render();
 			camera.cullingMask = source.cullingMask;
 			byte[] visible = Render();
-			Plane[] frustum = GeometryUtility.CalculateFrustumPlanes(camera);
 			for (int index = 0; index < groups.Count; index++)
 			{
 				Group group = groups[index];
 				bool offscreen = group.WorldBounds.HasValue
 					&& !GeometryUtility.TestPlanesAABB(frustum, group.WorldBounds.Value);
 				byte[] regionFootprint = footprint;
-				if (version == 2 && group.Region.shape == "circle")
+				byte[] regionVisible = visible;
+				if (version == 2 && independent[index])
 				{
-					// Other neutral groups may overlap this one in depth. Its complete
-					// footprint, center, and coverage check must be independent of them.
 					feedbackDraws.Clear();
 					foreach (Renderer renderer in group.Sources) QueueRegionDraw(renderer, index + 1);
 					camera.cullingMask = 0;
 					regionFootprint = Render();
+					camera.cullingMask = source.cullingMask;
+					regionVisible = Render();
 				}
-				Measure(group.Region, index + 1, regionFootprint, visible, width, height, version == 1 && offscreen, version);
+				Measure(group.Region, index + 1, regionFootprint, regionVisible, width, height, version == 1 && offscreen, version);
 			}
 			if (version == 2)
 			{
@@ -185,7 +192,8 @@ public sealed class GptntFeedback : IDisposable
 				// verified casing geometry can establish that an entire envelope is hidden.
 				feedbackDraws.Clear();
 				foreach (Group group in groups)
-					if (group.Region.visibility != "visible" && ProveInvisible(group, source, scene))
+					if (group.Region.visibility != "visible"
+						&& ProveInvisible(group, ProofRenderers(group), source, scene))
 					{
 						group.Region.visibility = "invisible";
 						group.Region.failure = null;
@@ -448,6 +456,106 @@ public sealed class GptntFeedback : IDisposable
 		return source.bounds;
 	}
 
+	private bool[] FindOverlappingGroups(List<Group> groups)
+	{
+		bool[] independent = new bool[groups.Count];
+		ScreenBounds[] projected = new ScreenBounds[groups.Count];
+		Plane[] frustum = GeometryUtility.CalculateFrustumPlanes(camera);
+		for (int index = 0; index < groups.Count; index++)
+		{
+			if (!groups[index].WorldBounds.HasValue)
+			{
+				for (int all = 0; all < independent.Length; all++) independent[all] = true;
+				return independent;
+			}
+			if (!IsFiniteBounds(groups[index].WorldBounds.Value))
+			{
+				// Invalid bounds cannot safely prove that two regions are disjoint.
+				for (int all = 0; all < independent.Length; all++) independent[all] = true;
+				return independent;
+			}
+			// Regions wholly outside this view cannot collide with any rasterized
+			// group, even when their bounds are behind the camera.
+			if (!GeometryUtility.TestPlanesAABB(frustum, groups[index].WorldBounds.Value)) continue;
+			if (!TryProjectBounds(groups[index].WorldBounds.Value, out projected[index]))
+			{
+				// Near-plane crossings and non-finite projections make overlap uncertain.
+				// In that uncommon view, isolate every region rather than share labels.
+				for (int all = 0; all < independent.Length; all++) independent[all] = true;
+				return independent;
+			}
+		}
+		for (int left = 0; left < groups.Count; left++) for (int right = left + 1; right < groups.Count; right++)
+		{
+			if (!GeometryUtility.TestPlanesAABB(frustum, groups[left].WorldBounds.Value)
+				|| !GeometryUtility.TestPlanesAABB(frustum, groups[right].WorldBounds.Value)) continue;
+			if (Overlaps(projected[left], projected[right]))
+				independent[left] = independent[right] = true;
+		}
+		return independent;
+	}
+
+	private bool TryProjectBounds(Bounds bounds, out ScreenBounds result)
+	{
+		result = new ScreenBounds { MinX = float.PositiveInfinity, MinY = float.PositiveInfinity, MaxX = float.NegativeInfinity, MaxY = float.NegativeInfinity };
+		if (!IsFinite(bounds.center.x) || !IsFinite(bounds.center.y) || !IsFinite(bounds.center.z)
+			|| !IsFinite(bounds.extents.x) || !IsFinite(bounds.extents.y) || !IsFinite(bounds.extents.z)) return false;
+		for (int corner = 0; corner < 8; corner++)
+		{
+			Vector3 point = bounds.center + Vector3.Scale(bounds.extents, new Vector3(
+				(corner & 1) == 0 ? -1 : 1, (corner & 2) == 0 ? -1 : 1, (corner & 4) == 0 ? -1 : 1));
+			Vector3 viewport = camera.WorldToViewportPoint(point);
+			if (!IsSafeViewportPoint(viewport, camera.nearClipPlane)) return false;
+			if (!TryScaleViewportPoint(viewport, target.width, target.height, out ScreenBounds pixel)) return false;
+			result.MinX = Math.Min(result.MinX, pixel.MinX); result.MaxX = Math.Max(result.MaxX, pixel.MaxX);
+			result.MinY = Math.Min(result.MinY, pixel.MinY); result.MaxY = Math.Max(result.MaxY, pixel.MaxY);
+		}
+		// Two pixels of slack cover rasterization at the projected bounds edge.
+		return TryExpandProjectedBounds(ref result, 2);
+	}
+
+	private static bool IsFinite(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
+	private static bool IsFiniteBounds(Bounds bounds)
+	{
+		return IsFinite(bounds.center.x) && IsFinite(bounds.center.y) && IsFinite(bounds.center.z)
+			&& IsFinite(bounds.extents.x) && IsFinite(bounds.extents.y) && IsFinite(bounds.extents.z);
+	}
+
+	private static bool TryScaleViewportPoint(Vector3 viewport, int width, int height, out ScreenBounds point)
+	{
+		point = new ScreenBounds();
+		if (!IsFinite(viewport.x) || !IsFinite(viewport.y) || width <= 0 || height <= 0) return false;
+		float x = viewport.x * width, y = viewport.y * height;
+		if (!IsFinite(x) || !IsFinite(y)) return false;
+		point = new ScreenBounds { MinX = x, MaxX = x, MinY = y, MaxY = y };
+		return true;
+	}
+
+	private static bool TryExpandProjectedBounds(ref ScreenBounds bounds, float slack)
+	{
+		if (!IsFinite(slack) || slack < 0 || !IsFiniteScreenBounds(bounds)) return false;
+		bounds.MinX -= slack; bounds.MinY -= slack; bounds.MaxX += slack; bounds.MaxY += slack;
+		return IsFiniteScreenBounds(bounds);
+	}
+
+	private static bool IsFiniteScreenBounds(ScreenBounds bounds)
+	{
+		return IsFinite(bounds.MinX) && IsFinite(bounds.MinY) && IsFinite(bounds.MaxX) && IsFinite(bounds.MaxY)
+			&& bounds.MinX <= bounds.MaxX && bounds.MinY <= bounds.MaxY;
+	}
+
+	private static bool IsSafeViewportPoint(Vector3 point, float nearPlane)
+	{
+		return IsFinite(point.x) && IsFinite(point.y) && IsFinite(point.z)
+			&& IsFinite(nearPlane) && point.z > nearPlane;
+	}
+
+	private static bool Overlaps(ScreenBounds left, ScreenBounds right)
+	{
+		return left.MinX <= right.MaxX && left.MaxX >= right.MinX
+			&& left.MinY <= right.MaxY && left.MaxY >= right.MinY;
+	}
+
 	private static bool HasKnownEnvelopeShader(Renderer renderer)
 	{
 		if (!(renderer is MeshRenderer) || renderer.sharedMaterials.Length == 0) return false;
@@ -468,10 +576,18 @@ public sealed class GptntFeedback : IDisposable
 		return true;
 	}
 
-	private bool ProveInvisible(Group group, Camera source, Renderer[] scene)
+	private static List<Renderer> ProofRenderers(Group group)
 	{
-		if (group.Envelope.Count == 0 || GL.invertCulling) return false;
-		foreach (Renderer renderer in group.Envelope)
+		// The user accepts the faint residual glow when a physical strike marker is
+		// hidden, just as with status LEDs. Prove only Active/Inactive strike meshes;
+		// the separate LightGlow remains in Envelope for all other visibility checks.
+		return group.Region.kind == "strikes" ? group.Sources : group.Envelope;
+	}
+
+	private bool ProveInvisible(Group group, List<Renderer> proofRenderers, Camera source, Renderer[] scene)
+	{
+		if (proofRenderers.Count == 0 || GL.invertCulling) return false;
+		foreach (Renderer renderer in proofRenderers)
 			if (!HasKnownEnvelopeShader(renderer) || (source.cullingMask & (1 << renderer.gameObject.layer)) == 0) return false;
 		TwitchBomb[] bombs = UnityEngine.Object.FindObjectsOfType<TwitchBomb>();
 		if (bombs.Length != 1) return false;
@@ -503,7 +619,7 @@ public sealed class GptntFeedback : IDisposable
 			}
 			if (occluders == 0) return false;
 			feedbackDraws.Clear();
-			foreach (Renderer renderer in group.Envelope)
+			foreach (Renderer renderer in proofRenderers)
 			{
 				bool hasSnapshot = false;
 				foreach (SavedRenderer state in saved) if (state.Renderer == renderer) hasSnapshot = true;
@@ -523,7 +639,7 @@ public sealed class GptntFeedback : IDisposable
 			if (!hasFootprint)
 			{
 				Plane[] planes = GeometryUtility.CalculateFrustumPlanes(camera);
-				foreach (Renderer renderer in group.Envelope)
+				foreach (Renderer renderer in proofRenderers)
 					if (GeometryUtility.TestPlanesAABB(planes, renderer.bounds)) return false;
 				return true;
 			}
@@ -613,8 +729,8 @@ public sealed class GptntFeedback : IDisposable
 			region.visibility = "invisible";
 			return;
 		}
-		bool partialStatus = version == 2 && region.kind == "status" && region.shape == "circle";
-		if (seen == 0 || (seen != count && !partialStatus))
+		bool partialShape = version == 2 && (region.shape == "circle" || region.shape == "rectangle");
+		if (seen == 0 || (seen != count && !partialShape))
 		{
 			region.visibility = "unavailable";
 			region.failure = "Feedback visibility could not be established";
