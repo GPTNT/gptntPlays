@@ -167,9 +167,17 @@ public sealed class GptntFeedback : IDisposable
 				Group group = groups[index];
 				bool offscreen = group.WorldBounds.HasValue
 					&& !GeometryUtility.TestPlanesAABB(frustum, group.WorldBounds.Value);
-				Measure(group.Region, index + 1, footprint, visible, width, height, version == 1 && offscreen);
-				if (version == 2 && group.Region.visibility == "visible")
-					group.Region.radius = 24 * Math.Max(width / 512f, height / 384f);
+				byte[] regionFootprint = footprint;
+				if (version == 2 && group.Region.shape == "circle")
+				{
+					// Other neutral groups may overlap this one in depth. Its complete
+					// footprint, center, and coverage check must be independent of them.
+					feedbackDraws.Clear();
+					foreach (Renderer renderer in group.Sources) QueueRegionDraw(renderer, index + 1);
+					camera.cullingMask = 0;
+					regionFootprint = Render();
+				}
+				Measure(group.Region, index + 1, regionFootprint, visible, width, height, version == 1 && offscreen, version);
 			}
 			if (version == 2)
 			{
@@ -588,7 +596,7 @@ public sealed class GptntFeedback : IDisposable
 		return (byte[]) bytes.Clone();
 	}
 
-	private static void Measure(FeedbackRegion region, int id, byte[] footprint, byte[] visible, int width, int height, bool provenOffscreen)
+	private static void Measure(FeedbackRegion region, int id, byte[] footprint, byte[] visible, int width, int height, bool provenOffscreen, int version)
 	{
 		int count = 0, seen = 0, x0 = width, y0 = height, x1 = 0, y1 = 0;
 		for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
@@ -605,19 +613,46 @@ public sealed class GptntFeedback : IDisposable
 			region.visibility = "invisible";
 			return;
 		}
-		if (seen == 0 || seen != count)
+		bool partialStatus = version == 2 && region.kind == "status" && region.shape == "circle";
+		if (seen == 0 || (seen != count && !partialStatus))
 		{
 			region.visibility = "unavailable";
 			region.failure = "Feedback visibility could not be established";
 			return;
 		}
-		region.visibility = "visible";
 		float scale = Math.Max(width / 512f, height / 384f);
+		float centerX = (x0 + x1) / 2f, centerY = (y0 + y1) / 2f;
+		float radius = (version == 2 ? 24 : 28) * scale;
+		if (version == 2 && region.shape == "circle"
+			&& !FootprintFitsCircle(footprint, id, width, height, centerX, centerY, radius))
+		{
+			region.visibility = "unavailable";
+			region.failure = "Feedback circle does not cover the complete neutral footprint";
+			return;
+		}
+		region.visibility = "visible";
 		int padding = (int) Math.Ceiling(4 * scale);
-		region.center = new float[] { (x0 + x1) / 2f, (y0 + y1) / 2f };
-		// The chosen status radius is independent of the neutral mesh or glow extent.
-		region.radius = 28 * scale;
+		region.center = new float[] { centerX, centerY };
+		// Keep the configured radius, including its accepted residual glow policy.
+		region.radius = radius;
 		region.bounds = new int[] { Math.Max(0, x0 - padding), Math.Max(0, y0 - padding), Math.Min(width, x1 + padding), Math.Min(height, y1 + padding) };
+	}
+
+
+	private static bool FootprintFitsCircle(byte[] footprint, int id, int width, int height, float centerX, float centerY, float radius)
+	{
+		double radiusSquared = (double) radius * radius;
+		for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
+		{
+			int offset = (y * width + x) * 3;
+			if (footprint[offset] != id || footprint[offset + 1] != 0 || footprint[offset + 2] != 0) continue;
+			// Cover the farthest corner of the whole pixel cell. Python includes
+			// pixel centers out to radius + sqrt(0.5), so this is conservative.
+			double dx = Math.Abs(x + 0.5 - centerX) + 0.5;
+			double dy = Math.Abs(height - y - 0.5 - centerY) + 0.5;
+			if (dx * dx + dy * dy > radiusSquared) return false;
+		}
+		return true;
 	}
 
 	public void Dispose()
