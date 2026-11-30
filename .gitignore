@@ -35,3 +35,7 @@ sysinfo.txt
 !/Assets/Plugins/Managed/BouncyCastle.Crypto.dll.meta
 
 /docker-ktane/ktane/
+# The feedback measurement harness is maintained source, not Unity output.
+!/Tests/FeedbackVisibilityTests.csproj
+/Tests/bin/
+/Tests/obj/
