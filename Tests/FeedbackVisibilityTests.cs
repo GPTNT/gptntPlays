@@ -54,6 +54,9 @@ internal static class FeedbackVisibilityTests
 			("v2 partial rectangle indicators use the whole footprint", PartialRectangles),
 			("v2 zero-visible status remains unavailable", ZeroVisible),
 			("v2 zero-visible rectangle remains unavailable", ZeroVisibleRectangle),
+			("v2 unavailable regions expose footprint dimensions", UnavailableFootprint),
+			("empty and visible regions omit footprint dimensions", FootprintOnlyWhenUncertain),
+			("v1 unavailable regions omit footprint dimensions", LegacyFootprint),
 			("zero-visible strikes prove physical sources while allowing glow", StrikePhysicalProof),
 			("other indicators retain full-envelope proof", OtherIndicatorsFullEnvelopeProof),
 			("projected disjoint regions can share captures", DisjointProjectedBounds),
@@ -138,6 +141,19 @@ internal static class FeedbackVisibilityTests
 	}
 	private static void ZeroVisible() => Equal(Field<string>(Measure(Pixels(Small), Pixels()), "visibility"), "unavailable");
 	private static void ZeroVisibleRectangle() => Equal(Field<string>(Measure(Pixels(Small), Pixels(), kind: "strikes"), "visibility"), "unavailable");
+	private static void UnavailableFootprint()
+	{
+		object region = Measure(Pixels((10, 20), (12, 21), (10, 21)), Pixels(), kind: "strikes");
+		Equal(Field<int?>(region, "footprintPixels"), 3);
+		Equal(Field<int?>(region, "footprintWidth"), 3);
+		Equal(Field<int?>(region, "footprintHeight"), 2);
+	}
+	private static void FootprintOnlyWhenUncertain()
+	{
+		Equal(Field<int?>(Measure(Pixels(), Pixels()), "footprintPixels"), null);
+		Equal(Field<int?>(Measure(Pixels(Small), Pixels(Small)), "footprintPixels"), null);
+	}
+	private static void LegacyFootprint() => Equal(Field<int?>(Measure(Pixels(Small), Pixels(), 1), "footprintPixels"), null);
 	private static object ProofGroup(string kind, int sourceCount, int envelopeCount)
 	{
 		object group = Activator.CreateInstance(groupType, true)!;

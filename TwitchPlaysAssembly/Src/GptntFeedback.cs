@@ -26,6 +26,12 @@ public class FeedbackRegion
 	public float[] center;
 	public float radius;
 	public string failure;
+	[JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+	public int? footprintPixels;
+	[JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+	public int? footprintWidth;
+	[JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+	public int? footprintHeight;
 }
 
 public class FeedbackFrame
@@ -214,6 +220,9 @@ public sealed class GptntFeedback : IDisposable
 			{
 				region.visibility = "unavailable";
 				region.failure = error.Message;
+				region.footprintPixels = null;
+				region.footprintWidth = null;
+				region.footprintHeight = null;
 			}
 		}
 		finally
@@ -734,6 +743,12 @@ public sealed class GptntFeedback : IDisposable
 		{
 			region.visibility = "unavailable";
 			region.failure = "Feedback visibility could not be established";
+			if (version == 2 && seen == 0 && count > 0)
+			{
+				region.footprintPixels = count;
+				region.footprintWidth = x1 - x0;
+				region.footprintHeight = y1 - y0;
+			}
 			return;
 		}
 		float scale = Math.Max(width / 512f, height / 384f);
