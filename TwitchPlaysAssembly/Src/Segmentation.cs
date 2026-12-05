@@ -208,10 +208,20 @@ public class Segmentation : MonoBehaviour
 		if (!objects[0].name.StartsWith("VennWire") || objects[0].name.StartsWith("VennWiresComponent")) return objects;
 		
 		List<GameObject> vennObjects = new List<GameObject>();
-		Transform venn = KTInputManager.Instance.SelectableManager.GetCurrentParent().transform;
+		Transform parent = KTInputManager.Instance.SelectableManager.GetCurrentParent().transform;
+		// Twitch Plays can append a module camera after the highlight, so the
+		// wire container is not reliably the penultimate child of the module.
+		Transform venn = null;
+		foreach (Transform child in parent)
+		{
+			if (child.name != "Component_VennWires") continue;
+			if (venn != null)
+				throw new InvalidOperationException("Venn wire render container is ambiguous");
+			venn = child;
+		}
+		if (venn == null || venn.childCount < 6)
+			throw new InvalidOperationException("Venn wire render container is missing or incomplete");
 		int childCount = venn.childCount;
-		venn = venn.GetChild(childCount - 2);
-		childCount = venn.childCount;
 		for (int i = childCount - 1; i > childCount - 7; i--)
 		{
 			Transform child = venn.GetChild(i);
